@@ -1184,15 +1184,51 @@ class SessionManager:
     def browser_close(self) -> dict[str, Any]:
         return browser_close_session()
 
+    def _artifact_roots(self, session_id: str) -> list[tuple[Path, bool]]:
+        """Return the session's granted directories in resolution order.
+
+        The live engine is authoritative because ``request_directory`` mutates its shared
+        roots list immediately.  Without a live engine, reconstruct the same list from the
+        persisted conversation.  Unknown sessions retain the historical standalone-server
+        behaviour of using ``default_workspace``.
+        """
+        engine = self._engines.get(session_id)
+        if engine is not None and getattr(engine, "roots", None):
+            raw = [(Path(r.path), bool(r.writable)) for r in engine.roots]
+        else:
+            record = self.session_store.load(session_id)
+            if record and record.workspace:
+                raw = [(Path(record.workspace), True)]
+                raw.extend(
+                    (Path(str(r.get("path", ""))), bool(r.get("writable", False)))
+                    for r in (record.extra_roots or [])
+                    if str(r.get("path", "")).strip()
+                )
+            elif self.default_workspace:
+                raw = [(Path(self.default_workspace), True)]
+            else:
+                raw = []
+
+        out: list[tuple[Path, bool]] = []
+        seen: set[Path] = set()
+        for path, writable in raw:
+            root = path.expanduser().resolve()
+            if root in seen:
+                continue
+            seen.add(root)
+            out.append((root, writable))
+        return out
+
     def list_artifacts(self, session_id: str) -> list[dict[str, Any]]:
-        record = self.session_store.load(session_id)
-        workspace = record.workspace if record else self.default_workspace
-        if not workspace:
-            return []
-        root = Path(workspace).expanduser().resolve()
-        if not root.is_dir():
+        roots = [
+            root
+            for root, writable in self._artifact_roots(session_id)
+            if writable and root.is_dir()
+        ]
+        if not roots:
             return []
         out: list[dict[str, Any]] = []
+        seen_files: set[Path] = set()
         suffixes = {
             ".md",
             ".markdown",
@@ -1222,32 +1258,40 @@ class SessionManager:
             ".doc",
             ".docm",
         }
-        for path in root.rglob("*"):
-            try:
-                rel = path.relative_to(root)
-                if any(
-                    part.startswith(".")
-                    or part in {"node_modules", "target", "dist", "__pycache__"}
-                    for part in rel.parts
-                ):
+        for index, root in enumerate(roots):
+            for path in root.rglob("*"):
+                try:
+                    rel = path.relative_to(root)
+                    if any(
+                        part.startswith(".")
+                        or part in {"node_modules", "target", "dist", "__pycache__"}
+                        for part in rel.parts
+                    ):
+                        continue
+                    if not path.is_file() or path.suffix.lower() not in suffixes:
+                        continue
+                    resolved = path.resolve()
+                    # Do not list a symlink that escapes this granted directory.
+                    resolved.relative_to(root)
+                    if resolved in seen_files:
+                        continue
+                    seen_files.add(resolved)
+                    st = resolved.stat()
+                    out.append(
+                        {
+                            # Preserve workspace-relative identifiers for the primary root.
+                            # Extra-root artifacts use their absolute path so duplicate relative
+                            # names remain unambiguous when the viewer calls read/reveal.
+                            "path": str(rel) if index == 0 else str(resolved),
+                            "abs_path": str(resolved),
+                            "name": resolved.name,
+                            "kind": _artifact_kind(resolved),
+                            "size": st.st_size,
+                            "modified_at": st.st_mtime,
+                        }
+                    )
+                except (OSError, ValueError):
                     continue
-                if not path.is_file() or path.suffix.lower() not in suffixes:
-                    continue
-                st = path.stat()
-                out.append(
-                    {
-                        "path": str(rel),
-                        # Absolute path for "Copy path" — the relative one is useless outside
-                        # the app (tester catch 2026-07-12: it copied just the filename).
-                        "abs_path": str(path),
-                        "name": path.name,
-                        "kind": _artifact_kind(path),
-                        "size": st.st_size,
-                        "modified_at": st.st_mtime,
-                    }
-                )
-            except OSError:
-                continue
         out.sort(key=lambda a: a["modified_at"], reverse=True)
         return out[:80]
 
@@ -1256,20 +1300,29 @@ class SessionManager:
     def _artifact_target(
         self, session_id: str, path: str
     ) -> tuple[Optional[Path], Optional[str]]:
-        """Resolve an artifact path under the session's workspace, or (None, error)."""
-        record = self.session_store.load(session_id)
-        workspace = record.workspace if record else self.default_workspace
-        if not workspace:
+        """Resolve an artifact inside any directory granted to this session."""
+        roots = [root for root, _writable in self._artifact_roots(session_id)]
+        if not roots:
             return None, "no workspace"
-        root = Path(workspace).expanduser().resolve()
-        target = (root / path).expanduser().resolve()
-        try:
-            target.relative_to(root)
-        except ValueError:
-            return None, "path escapes workspace"
-        if not target.is_file():
-            return None, "not found"
-        return target, None
+
+        requested = Path(path).expanduser()
+        candidates = (
+            [requested.resolve()]
+            if requested.is_absolute()
+            else [(root / requested).resolve() for root in roots]
+        )
+        confined = False
+        for target in candidates:
+            if not any(_path_is_under(target, root) for root in roots):
+                continue
+            confined = True
+            if target.is_file():
+                return target, None
+        return (
+            (None, "not found")
+            if confined
+            else (None, "path escapes session directories")
+        )
 
     def read_artifact(self, session_id: str, path: str) -> dict[str, Any]:
         target, err = self._artifact_target(session_id, path)
@@ -3715,6 +3768,14 @@ def _recent_files(workspace: str, *, since: float, limit: int = 20) -> list[str]
         if len(out) >= limit:
             break
     return out
+
+
+def _path_is_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def _artifact_kind(path: Path) -> str:
