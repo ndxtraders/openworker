@@ -65,6 +65,7 @@ import { ApprovalCard } from "./components/ApprovalCard";
 import { DirectoryRequestCard } from "./components/DirectoryRequestCard";
 import { PlanCard } from "./components/PlanCard";
 import { WorkspaceTrustPrompt } from "./components/WorkspaceTrustPrompt";
+import { TracePanel } from "./components/TracePanel";
 
 const newId = () =>
   (crypto as any).randomUUID ? crypto.randomUUID().slice(0, 12) : Math.random().toString(36).slice(2, 14);
@@ -171,6 +172,9 @@ export function App() {
   const [surfaces, setSurfaces] = useState<SurfaceVisibility>({ cowork: true, chat: false, code: false });
   const [mode, setMode] = useState("interactive");
   const [connected, setConnected] = useState(false);
+  const [voiceMode, setVoiceMode] = useState(false);
+  const voiceModeRef = useRef(voiceMode);
+  voiceModeRef.current = voiceMode;
   const [running, setRunning] = useState(false);
   const [items, setItems] = useState<Item[]>([]);
   const [streaming, setStreamingState] = useState("");
@@ -728,6 +732,18 @@ export function App() {
           break;
         case "turn_done":
           setRunning(false);
+          if (voiceModeRef.current) {
+            setItems((prev) => {
+              const lastItem = [...prev].reverse().find((i) => i.kind === "assistant");
+              if (lastItem) {
+                const textToSpeak = lastItem.text || lastItem.reasoning;
+                if (textToSpeak) {
+                  window.dispatchEvent(new CustomEvent("voice-mode-trigger-tts", { detail: { text: textToSpeak } }));
+                }
+              }
+              return prev;
+            });
+          }
           refreshSessions();
           // Catch-all artifact refresh: files created via shell or on a brand-new session (whose
           // record only exists after the first save) appear once the turn completes.
@@ -843,9 +859,19 @@ export function App() {
   }, [surface, sessionId, browserRefreshKey, markUnattended]);
 
   const send = (text: string, attachments?: Attachment[]) => {
+    let outboundText = text;
+    if (voiceModeRef.current) {
+      const tone = localStorage.getItem("ocw:conversation-tone") || "normal";
+      if (tone === "short") {
+        outboundText += "\n\n(System: Keep your response extremely concise, ideally 1-2 sentences.)";
+      } else if (tone === "extended") {
+        outboundText += "\n\n(System: Provide a highly detailed and extended response.)";
+      }
+    }
+    
     setItems((p) => [...p, { kind: "user", text, attachments, ts: Date.now() / 1000 }]);
     // The visible model rides along with the message (single source of truth per turn).
-    sessionRef.current?.userMessage(text, attachments, model);
+    sessionRef.current?.userMessage(outboundText, attachments, model);
     followLatest(); // sending always re-engages stream-following, wherever the user had scrolled
   };
   // Resolving a LIVE prompt also resolves its parked Inbox mirror server-side, but the polled
@@ -1561,6 +1587,8 @@ export function App() {
               onInterrupt={interrupt}
               onModeChange={changeMode}
               onModelChange={changeModel}
+              voiceMode={voiceMode}
+              onVoiceModeChange={setVoiceMode}
               workspace={needsWorkspace(agent) ? workspace || "" : undefined}
               unattended={unattended}
               onUnattendedChange={agent !== "chat" ? toggleUnattended : undefined}
@@ -1616,7 +1644,20 @@ export function App() {
             active={surface === "session" && agent !== "chat" && !railHidden}
             sessionId={sessionId}
             refreshKey={browserRefreshKey}
-            toolNames={items.filter((i) => i.kind === "tool").map((i: any) => i.name)}
+            usage={usage}
+            model={model}
+            contextWindow={modelContextWindows[model] || 128000}
+            tools={[...new Set(items.filter((i) => i.kind === "tool").map((i: any) => i.name))]}
+            skills={[
+              ...new Set(
+                items
+                  .filter((i: any) => i.kind === "tool" && i.name === "load_skill")
+                  .map((i: any) => {
+                    try { const a = typeof i.args === "string" ? JSON.parse(i.args) : i.args; return a?.name; } catch { return null; }
+                  })
+                  .filter(Boolean) as string[]
+              ),
+            ]}
             todo={todo}
             running={running}
             onPreviewChange={onArtifactPreview}
@@ -1667,6 +1708,7 @@ export function App() {
           onClose={() => setWorkspaceTrustRequest(null)}
         />
       )}
+      <TracePanel />
     </div>
   );
 }

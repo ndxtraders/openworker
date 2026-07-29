@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import {
   getSettings,
   getTrustedWorkspaces,
@@ -31,6 +31,14 @@ import {
   verifyDictationModel,
   type DictationDownloadProgress,
   type DictationStatus,
+  getTtsStatus,
+  synthesizeAndPlay,
+  stopTts,
+  downloadTtsModel,
+  deleteTtsModel,
+  listenTtsDownloadProgress,
+  type TtsStatus,
+  type TtsDownloadProgress,
 } from "../tauri";
 import { useThemePref } from "../theme";
 import { Icon } from "./Icon";
@@ -61,7 +69,7 @@ const BTN_BORDERED =
 const SET_TABS: { key: SetTab; label: string; icon: "sliders" | "code" | "mic" | "sparkle" }[] = [
   { key: "appearance", label: "General", icon: "sliders" },
   { key: "models", label: "Models", icon: "code" },
-  { key: "voice", label: "Voice input", icon: "mic" },
+  { key: "voice", label: "Voice", icon: "mic" },
   { key: "personas", label: "Personas", icon: "sparkle" },
 ];
 
@@ -121,7 +129,7 @@ export function SettingsView({
               </div>
             </section>
           ) : tab === "voice" ? (
-            <VoiceInputSection />
+            <VoiceSection />
           ) : (
             <PersonasSection onOpenPersona={onOpenPersona} />
           )}
@@ -140,7 +148,72 @@ const formatBytes = (bytes: number) => {
   return `${Math.round(bytes / 1024 / 1024)} MiB`;
 };
 
-function VoiceInputSection() {
+function VoiceSection() {
+  const desktop = isTauri();
+  return (
+    <section>
+      <PanelHead
+        title="Voice"
+        sub="Speak naturally in the composer and hear the agent's responses. Processing stays on this device."
+      />
+      {!desktop ? (
+        <div className={CARD + " p-4 text-[13px] text-muted"}>Voice setup is available in the OpenWorker desktop app.</div>
+      ) : (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-green-200 bg-green-50/70 px-4 py-3 text-[12.5px] text-green-800">
+            <span className="font-medium">Private by design.</span> Audio is processed locally.
+          </div>
+          <VoiceToneCard />
+          <VoiceInputCard />
+          <VoiceOutputCard />
+        </div>
+      )}
+    </section>
+  );
+}
+
+function VoiceToneCard() {
+  const [tone, setTone] = useState(localStorage.getItem("ocw:conversation-tone") || "normal");
+  
+  return (
+    <div className={CARD + " p-4"}>
+      <div className="flex items-center gap-3 mb-4">
+        <div className="flex items-center justify-center w-8 h-8 rounded-full bg-panel">
+          <Icon name="chat" size={15} className="text-accent" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <h3 className="font-semibold text-ink text-[13.5px]">Voice Conversation Tone</h3>
+          <p className="text-[12px] text-muted leading-snug">
+            Control the length and detail of the agent's voice responses.
+          </p>
+        </div>
+      </div>
+      
+      <div className="grid grid-cols-3 gap-2">
+        <button
+          className={"px-3 py-2 border rounded-lg text-[12.5px] font-medium transition-colors " + (tone === "short" ? "border-accent bg-accent/10 text-accent" : "border-line bg-paper text-ink hover:bg-panel")}
+          onClick={() => { setTone("short"); localStorage.setItem("ocw:conversation-tone", "short"); }}
+        >
+          Short
+        </button>
+        <button
+          className={"px-3 py-2 border rounded-lg text-[12.5px] font-medium transition-colors " + (tone === "normal" ? "border-accent bg-accent/10 text-accent" : "border-line bg-paper text-ink hover:bg-panel")}
+          onClick={() => { setTone("normal"); localStorage.setItem("ocw:conversation-tone", "normal"); }}
+        >
+          Normal
+        </button>
+        <button
+          className={"px-3 py-2 border rounded-lg text-[12.5px] font-medium transition-colors " + (tone === "extended" ? "border-accent bg-accent/10 text-accent" : "border-line bg-paper text-ink hover:bg-panel")}
+          onClick={() => { setTone("extended"); localStorage.setItem("ocw:conversation-tone", "extended"); }}
+        >
+          Extended
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function VoiceInputCard() {
   const [status, setStatus] = useState<DictationStatus | null>(null);
   const [progress, setProgress] = useState<DictationDownloadProgress | null>(null);
   const [phase, setPhase] = useState<"idle" | "downloading" | "verifying" | "testing" | "transcribing">("idle");
@@ -256,21 +329,8 @@ function VoiceInputSection() {
   const ready = !!status?.supported && !!status?.model_verified && !!status?.test_passed;
 
   return (
-    <section>
-      <PanelHead
-        title="Voice input"
-        sub="Speak naturally in the composer. Recordings and transcripts stay on this device."
-      />
-
-      {!desktop ? (
-        <div className={CARD + " p-4 text-[13px] text-muted"}>Voice Input setup is available in the OpenWorker desktop app.</div>
-      ) : (
-        <div className="space-y-4">
-          <div className="rounded-xl border border-green-200 bg-green-50/70 px-4 py-3 text-[12.5px] text-green-800">
-            <span className="font-medium">Private by design.</span> Audio is held in memory only while you record and is transcribed locally.
-          </div>
-
-          <div className={CARD}>
+    <div className="space-y-4">
+      <div className={CARD}>
             <div className="p-4 flex items-start gap-3">
               <Icon name="code" size={18} className="text-accent mt-0.5" />
               <div className="min-w-0 flex-1">
@@ -341,10 +401,205 @@ function VoiceInputSection() {
             {testTranscript && <div className="border-t border-line bg-paper/50 px-4 py-3 text-[13px]">“{testTranscript}”</div>}
           </div>
 
-          {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-[12px] text-red-700">{error}</div>}
+      {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-[12px] text-red-700">{error}</div>}
+    </div>
+  );
+}
+
+function VoiceOutputCard() {
+  const [status, setStatus] = useState<TtsStatus | null>(null);
+  const [progress, setProgress] = useState<TtsDownloadProgress | null>(null);
+  const [phase, setPhase] = useState<"idle" | "downloading">("idle");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten = () => {};
+    void listenTtsDownloadProgress((next) => {
+      if (active) setProgress(next);
+    }).then((stop) => {
+      unlisten = stop;
+    });
+    void getTtsStatus().then((initial) => {
+      if (active && initial) setStatus(initial);
+    });
+    return () => {
+      active = false;
+      unlisten();
+    };
+  }, []);
+
+  const download = async () => {
+    setError(null);
+    setProgress({ bytes_downloaded: 0, total_bytes: status?.model_bytes || 45000000 });
+    setPhase("downloading");
+    try {
+      setStatus(await downloadTtsModel());
+    } catch (e) {
+      setError(voiceError(e));
+      const latest = await getTtsStatus();
+      if (latest) setStatus(latest);
+    } finally {
+      setPhase("idle");
+    }
+  };
+
+  const remove = async () => {
+    if (!window.confirm("Delete the local TTS model?")) return;
+    setError(null);
+    try {
+      setStatus(await deleteTtsModel());
+      setProgress(null);
+    } catch (e) {
+      setError(voiceError(e));
+    }
+  };
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  const test = async () => {
+    setError(null);
+    const customUrl = localStorage.getItem("ocw:custom-tts-url");
+    const customModel = localStorage.getItem("ocw:custom-tts-model") || "tts-1";
+    const customKey = localStorage.getItem("ocw:custom-tts-key") || "dummy_key";
+    const customVoice = localStorage.getItem("ocw:custom-tts-voice") || "alloy";
+
+    try {
+      if (status?.is_playing || audioRef.current) {
+        if (audioRef.current) {
+          audioRef.current.pause();
+          audioRef.current = null;
+        } else {
+          await stopTts();
+        }
+        const latest = await getTtsStatus();
+        if (latest) setStatus(latest);
+      } else {
+        const testText = "Hi there, this is Open Worker testing the Text to Speech engine.";
+        if (customUrl) {
+          const res = await fetch(customUrl.replace(/\/+$/, "") + "/audio/speech", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${customKey}`,
+            },
+            body: JSON.stringify({ model: customModel, input: testText, voice: customVoice }),
+          });
+          if (!res.ok) {
+            const txt = await res.text().catch(() => "");
+            throw new Error(`Custom TTS error (${res.status}): ${txt}`);
+          }
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const audio = new Audio(url);
+          audioRef.current = audio;
+          audio.onended = () => { URL.revokeObjectURL(url); };
+          await audio.play();
+        } else {
+          await synthesizeAndPlay(testText);
+        }
+        const latest = await getTtsStatus();
+        if (latest) setStatus(latest);
+      }
+    } catch (e) {
+      setError(voiceError(e));
+    }
+  };
+  
+  if (!status) return null;
+  const downloading = phase === "downloading" || status.download_in_progress;
+  const progressPercent = Math.min(100, Math.round(((progress?.bytes_downloaded || 0) / (progress?.total_bytes || 1)) * 100));
+
+  return (
+    <div className={CARD}>
+      <div className="p-4 flex items-center gap-3">
+        <div className="w-9 h-9 rounded-lg bg-accentSoft text-accent grid place-items-center font-semibold">T</div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[13.5px] font-medium">Text-to-Speech</div>
+          <div className="text-[12px] text-muted mt-0.5">
+            {status.model_installed ? `Installed · ${formatBytes(status.model_bytes)}` : `Local TTS model · ${formatBytes(status.model_bytes)}`}
+          </div>
+        </div>
+        {status.model_installed ? (
+          <>
+            <button className={BTN_BORDERED} onClick={() => void test()}>{status.is_playing ? "Stop" : "Test Voice"}</button>
+            <button className="text-[12px] text-red-600 px-2 py-2" onClick={() => void remove()}>Delete</button>
+          </>
+        ) : downloading ? (
+          <span className="text-[12px] text-muted">Downloading…</span>
+        ) : (
+          <button className={BTN_ACCENT} onClick={() => void download()}>Download model</button>
+        )}
+      </div>
+      {downloading && (
+        <div className="border-t border-line px-4 py-3">
+          <div className="h-1.5 rounded-full bg-line overflow-hidden"><div className="h-full bg-accent transition-all" style={{ width: `${progressPercent}%` }} /></div>
+          <div className="mt-1.5 text-[11.5px] text-muted flex"><span>{formatBytes(progress?.bytes_downloaded || 0)} of {formatBytes(progress?.total_bytes || 1)}</span><span className="ml-auto">{progressPercent}%</span></div>
         </div>
       )}
-    </section>
+      <div className="border-t border-line px-4 py-3">
+        <label className="block mb-2 text-[12px] font-medium text-ink">Custom OpenAI-compatible TTS URL (Optional)</label>
+        <input
+          type="text"
+          className={INPUT + " w-full"}
+          placeholder="http://127.0.0.1:8000/v1"
+          defaultValue={localStorage.getItem("ocw:custom-tts-url") || ""}
+          onChange={(e) => {
+            if (e.target.value) localStorage.setItem("ocw:custom-tts-url", e.target.value);
+            else localStorage.removeItem("ocw:custom-tts-url");
+          }}
+        />
+        <div className="text-[11.5px] text-muted mt-1.5 mb-3">
+          If set, TTS will use this endpoint instead of the local model. It will POST to <code>{"{URL}/audio/speech"}</code>.
+        </div>
+        
+        <label className="block mb-2 text-[12px] font-medium text-ink">Custom TTS Model (Optional)</label>
+        <input
+          type="text"
+          className={INPUT + " w-full"}
+          placeholder="tts-1"
+          defaultValue={localStorage.getItem("ocw:custom-tts-model") || ""}
+          onChange={(e) => {
+            if (e.target.value) localStorage.setItem("ocw:custom-tts-model", e.target.value);
+            else localStorage.removeItem("ocw:custom-tts-model");
+          }}
+        />
+        <div className="text-[11.5px] text-muted mt-1.5 mb-3">
+          The model name to request. Defaults to <code>tts-1</code>.
+        </div>
+
+        <label className="block mb-2 text-[12px] font-medium text-ink">Custom TTS API Key (Optional)</label>
+        <input
+          type="password"
+          className={INPUT + " w-full"}
+          placeholder="sk-..."
+          defaultValue={localStorage.getItem("ocw:custom-tts-key") || ""}
+          onChange={(e) => {
+            if (e.target.value) localStorage.setItem("ocw:custom-tts-key", e.target.value);
+            else localStorage.removeItem("ocw:custom-tts-key");
+          }}
+        />
+        <div className="text-[11.5px] text-muted mt-1.5 mb-3">
+          API key if required by your provider. A dummy key is sent if left blank.
+        </div>
+        
+        <label className="block mb-2 text-[12px] font-medium text-ink">Custom TTS Voice (Optional)</label>
+        <input
+          type="text"
+          className={INPUT + " w-full"}
+          placeholder="alloy"
+          defaultValue={localStorage.getItem("ocw:custom-tts-voice") || ""}
+          onChange={(e) => {
+            if (e.target.value) localStorage.setItem("ocw:custom-tts-voice", e.target.value);
+            else localStorage.removeItem("ocw:custom-tts-voice");
+          }}
+        />
+        <div className="text-[11.5px] text-muted mt-1.5">
+          The voice ID or name to use. Defaults to <code>alloy</code>.
+        </div>
+      </div>
+      {error && <div className="border-t border-line bg-red-50 px-4 py-3 text-[12px] text-red-700">{error}</div>}
+    </div>
   );
 }
 

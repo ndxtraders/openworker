@@ -196,6 +196,10 @@ MATRIX: dict[str, ModelEntry] = {
     "vertex:openweight/qwen/qwen3-coder-480b-a35b-instruct-maas": ModelEntry(
         "Qwen3 Coder · Vertex AI", _AGENTIC, 256_000
     ),
+    # -- local / ollama ---------------------------------------------------------
+    "local_llm:Qwen3.6-35B-A3B-6bit": ModelEntry("Qwen 3.6 35B · Local"),
+    "local_llm:gemma-4-12b-it-4bit": ModelEntry("Gemma 4 12B · Local"),
+    "local_llm:Qwen3.5-9B-MLX-4bit": ModelEntry("Qwen 3.5 9B · Local"),
 }
 
 

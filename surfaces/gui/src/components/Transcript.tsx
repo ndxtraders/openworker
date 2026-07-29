@@ -1,15 +1,106 @@
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import type { ApprovalDecision, Item } from "../types";
 import { shortArgs } from "./ApprovalCard";
 import { humanizeAsk, humanizeTool, type HumanLine } from "../humanize";
 import { Markdown } from "./Markdown";
 import { ConnectorMessageCard } from "./ConnectorMessageCard";
+import { SwarmGraph } from "./SwarmGraph";
 import { Icon } from "./Icon";
+import { synthesizeAndPlay, stopTts, isTauri, getTtsStatus } from "../tauri";
 
 // Hover affordances for a message bubble (FB-005): copy the raw text + the message's time.
 // Lives in a ZERO-HEIGHT strip under the bubble (absolute, inside the transcript's 20px gap)
 // so revealing it on group-hover never shifts the layout. `ts` is unix seconds — canonical
 // messages carry it, pre-stamp history doesn't, so the time simply omits itself when absent.
+
+export function playCustomTts(text: string, customUrl: string, customModel: string, customKey: string, customVoice: string, audioRef: React.MutableRefObject<HTMLAudioElement | null>): Promise<void> {
+  return new Promise(async (resolve, reject) => {
+    try {
+      // Strip markdown characters and replace newlines with periods to prevent
+      // TTS backends (like Qwen3) from splitting paragraphs and using different voices.
+      const cleanText = text
+        .replace(/[#*`~_-]/g, "")
+        .replace(/\n+/g, ". ")
+        .replace(/\.+/g, ".") // prevent double periods
+        .trim();
+
+      const res = await fetch(customUrl.replace(/\/+$/, "") + "/audio/speech", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${customKey || "dummy_key"}`,
+        },
+        body: JSON.stringify({ model: customModel || "tts-1", input: cleanText, voice: customVoice || "alloy" }),
+      });
+      if (!res.ok) throw new Error("TTS API fetch failed");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      audio.onended = () => { URL.revokeObjectURL(url); resolve(); };
+      audio.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+      audio.play().catch((e) => { URL.revokeObjectURL(url); reject(e); });
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+function BubblePlayTts({ text }: { text: string }) {
+  const [installed, setInstalled] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  
+  // Custom TTS setting overrides local engine
+  const customUrl = localStorage.getItem("ocw:custom-tts-url");
+  const customModel = localStorage.getItem("ocw:custom-tts-model") || "tts-1";
+  const customKey = localStorage.getItem("ocw:custom-tts-key") || "dummy_key";
+  const customVoice = localStorage.getItem("ocw:custom-tts-voice") || "alloy";
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    getTtsStatus().then((status) => setInstalled(status?.model_installed ?? false));
+  }, []);
+
+  if (!isTauri() || (!installed && !customUrl)) return null;
+
+  const toggle = async () => {
+    if (playing) {
+      if (customUrl && audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      } else {
+        await stopTts();
+      }
+      setPlaying(false);
+    } else {
+      setPlaying(true);
+      try {
+        if (customUrl) {
+          await playCustomTts(text, customUrl, customModel, customKey, customVoice, audioRef);
+        } else {
+          await synthesizeAndPlay(text);
+        }
+      } catch (e) {
+        console.error("TTS playback error", e);
+      } finally {
+        setPlaying(false);
+        audioRef.current = null;
+      }
+    }
+  };
+
+  return (
+    <button
+      className="flex items-center cursor-pointer hover:text-muted"
+      data-testid="bubble-play"
+      title={playing ? "Stop playing" : "Read aloud"}
+      onClick={toggle}
+    >
+      <Icon name={playing ? "stop" : "play"} size={11} />
+    </button>
+  );
+}
 function BubbleMeta({ text, ts, align }: { text: string; ts?: number; align: "left" | "right" }) {
   const [copied, setCopied] = useState(false);
   const when = typeof ts === "number" ? new Date(ts * 1000) : null;
@@ -40,6 +131,7 @@ function BubbleMeta({ text, ts, align }: { text: string; ts?: number; align: "le
         >
           {copied ? "Copied" : <Icon name="copy" size={11} />}
         </button>
+        {align === "left" && <BubblePlayTts text={text} />}
         {when && (
           <span data-testid="bubble-ts" title={when.toLocaleString()}>
             {when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
@@ -159,6 +251,11 @@ function StepRow({ tool, approval }: { tool: ToolItem; approval?: ApprovalItem }
   const [raw, setRaw] = useState(false);
   const running = tool.status === "…";
   const failed = tool.status !== "ok" && !running;
+  
+  if (tool.name === "delegate") {
+    return <SwarmGraph />;
+  }
+  
   return (
     <div>
       <div className="group flex items-baseline gap-2 px-2 py-0.5 rounded-lg hover:bg-paper" data-testid="turn-step">

@@ -6,6 +6,7 @@ import { formatTokens, totalTokens } from "../usage";
 import { Dropdown, type Option } from "./Dropdown";
 import { Icon } from "./Icon";
 import { Toggle } from "./Toggle";
+import { playCustomTts } from "./Transcript";
 import {
   cancelDictation,
   getDictationLevel,
@@ -13,6 +14,7 @@ import {
   isTauri,
   startDictation,
   stopDictation,
+  synthesizeAndPlay,
   type DictationStatus,
 } from "../tauri";
 
@@ -63,6 +65,8 @@ interface Props {
   onInterrupt: () => void;
   onModeChange: (mode: string) => void;
   onModelChange: (model: string) => void;
+  voiceMode?: boolean;
+  onVoiceModeChange?: (enabled: boolean) => void;
   // When set (Code/Cowork), the Mode menu is shown. The folder/roots + branch controls left the
   // composer for the Session settings drawer (§22) — folder access is standing session config.
   workspace?: string;
@@ -172,18 +176,47 @@ export function Composer(props: Props) {
   // trace reads as a real input meter (owner catch on DMG #28 — the first cut's bars were
   // decorative constants and read as fake).
   const [levels, setLevels] = useState<number[]>([]);
+  const silenceStartRef = useRef<number | null>(null);
+  const hasSpokenRef = useRef(false);
+
   useEffect(() => {
     if (!dictation?.recording) {
       setLevels([]);
+      silenceStartRef.current = null;
+      hasSpokenRef.current = false;
       return;
     }
     const timer = window.setInterval(() => {
       getDictationLevel().then((level) => {
-        if (typeof level === "number") setLevels((cur) => [...cur.slice(-13), level]);
+        if (typeof level === "number") {
+          setLevels((cur) => {
+            const next = [...cur.slice(-13), level];
+            
+            // Simple VAD for Voice Mode
+            if (props.voiceMode && !dictationBusy) {
+              const latestLevel = next[next.length - 1] ?? 0;
+              // 0.05 is a reasonable RMS volume threshold to detect speech
+              if (latestLevel > 0.05) {
+                hasSpokenRef.current = true;
+                silenceStartRef.current = null;
+              } else if (hasSpokenRef.current) {
+                if (silenceStartRef.current === null) {
+                  silenceStartRef.current = Date.now();
+                } else if (Date.now() - silenceStartRef.current > 1500) {
+                  // 1.5 seconds of silence after speaking -> auto stop and send
+                  silenceStartRef.current = null;
+                  hasSpokenRef.current = false;
+                  void toggleDictation();
+                }
+              }
+            }
+            return next;
+          });
+        }
       });
     }, 100);
     return () => window.clearInterval(timer);
-  }, [dictation?.recording]);
+  }, [dictation?.recording, props.voiceMode, dictationBusy]);
 
   useEffect(() => {
     if (!dictation?.recording) return;
@@ -199,6 +232,45 @@ export function Composer(props: Props) {
     window.addEventListener("keydown", cancelOnEscape);
     return () => window.removeEventListener("keydown", cancelOnEscape);
   }, [dictation?.recording]);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  
+  useEffect(() => {
+    const handleVoiceModeTrigger = async (e: Event) => {
+      const customEvent = e as CustomEvent<{ text: string }>;
+      const text = customEvent.detail.text;
+      const customUrl = localStorage.getItem("ocw:custom-tts-url");
+      const customModel = localStorage.getItem("ocw:custom-tts-model") || "tts-1";
+      const customKey = localStorage.getItem("ocw:custom-tts-key") || "dummy_key";
+      const customVoice = localStorage.getItem("ocw:custom-tts-voice") || "alloy";
+      
+      try {
+        if (customUrl) {
+          await playCustomTts(text, customUrl, customModel, customKey, customVoice, audioRef);
+        } else {
+          await synthesizeAndPlay(text);
+        }
+      } catch (err) {
+        console.error("Voice mode TTS failed", err);
+      }
+      
+      // Start dictation for the next turn
+      if (props.voiceMode) {
+        setDictationBusy("Starting microphone…");
+        try {
+          const recording = await startDictation();
+          if (recording?.recording) setDictation(recording);
+        } catch (err) {
+          setDictationError(err instanceof Error ? err.message : "Failed to restart dictation");
+        } finally {
+          setDictationBusy(null);
+        }
+      }
+    };
+    
+    window.addEventListener("voice-mode-trigger-tts", handleVoiceModeTrigger);
+    return () => window.removeEventListener("voice-mode-trigger-tts", handleVoiceModeTrigger);
+  }, [props.voiceMode]);
 
   const voiceReady = !!dictation?.supported && !!dictation?.model_verified && !!dictation?.test_passed;
   const recordingTime = `${Math.floor(recordingSeconds / 60)}:${String(recordingSeconds % 60).padStart(2, "0")}`;
@@ -292,7 +364,7 @@ export function Composer(props: Props) {
     }
   };
 
-  const toggleDictation = async () => {
+  const toggleDictation = async (isVadAutoStop = false) => {
     if (!isTauri() || dictationBusy) return;
     setDictationError(null);
     try {
@@ -300,11 +372,40 @@ export function Composer(props: Props) {
         setDictationBusy("Transcribing…");
         const transcript = await stopDictation();
         if (transcript === null) throw new Error("Could not transcribe your recording.");
-        if (transcript.trim()) {
-          setText((draft) => (draft.trim() ? `${draft.trimEnd()} ${transcript.trim()}` : transcript.trim()));
+        
+        let cleanTranscript = transcript.trim();
+        const lower = cleanTranscript.toLowerCase();
+        // Ignore common whisper hallucinations for silence
+        if (lower.includes("[blank_audio]") || lower.includes("no speech") || lower.includes("no audio") || lower.includes("silence")) {
+          cleanTranscript = "";
+        }
+        
+        let nextText = text;
+        if (cleanTranscript) {
+          nextText = text.trim() ? `${text.trimEnd()} ${cleanTranscript}` : cleanTranscript;
+          setText(nextText);
         }
         setDictation(await getDictationStatus());
-        textareaRef.current?.focus();
+        
+        // Auto-send in voice mode, whether manual stop or VAD stop
+        if (props.voiceMode) {
+          if (nextText.trim() || attachments.length > 0) {
+            props.onSend(nextText.trim(), attachments);
+            setText("");
+            setAttachments([]);
+          } else if (isVadAutoStop) {
+            // False VAD trigger on silence. Restart the microphone.
+            setDictationBusy("Restarting microphone…");
+            try {
+              const recording = await startDictation();
+              if (recording?.recording) setDictation(recording);
+            } catch (err) {
+              setDictationError(err instanceof Error ? err.message : "Failed to restart dictation");
+            }
+          }
+        } else {
+          textareaRef.current?.focus();
+        }
         return;
       }
 
@@ -509,28 +610,49 @@ export function Composer(props: Props) {
 
           {/* mic — immediately before send (owner call, DMG #28 walkthrough) */}
           {isTauri() && (
-            <button
-              className={
-                iconBtn +
-                (dictation?.recording ? " bg-red-50 text-red-600 hover:bg-red-100" : "") +
-                (dictationBusy ? " opacity-60" : "") +
-                (!voiceReady && !dictation?.recording ? " opacity-40" : "")
-              }
-              onClick={() => void toggleDictation()}
-              disabled={!!dictationBusy}
-              title={
-                dictationBusy ||
-                (dictation?.recording
-                  ? "Stop recording and transcribe"
-                  : voiceReady
-                    ? "Start local voice dictation"
-                    : "Configure Voice Input in Settings")
-              }
-              aria-label={dictation?.recording ? "Stop dictation" : voiceReady ? "Start dictation" : "Configure Voice Input in Settings"}
-              aria-disabled={!voiceReady && !dictation?.recording}
-            >
-              <Icon name={dictation?.recording ? "stop" : "mic"} size={16} />
-            </button>
+            <>
+              {voiceReady && props.onVoiceModeChange && (
+                <button
+                  className={
+                    iconBtn +
+                    (props.voiceMode ? " bg-accent text-white hover:brightness-105" : "")
+                  }
+                  onClick={() => {
+                    const next = !props.voiceMode;
+                    props.onVoiceModeChange?.(next);
+                    if (next && props.mode !== "auto") {
+                      props.onModeChange("auto");
+                    }
+                  }}
+                  title={props.voiceMode ? "Voice Chat Mode: ON" : "Voice Chat Mode: OFF"}
+                  aria-label="Toggle Voice Chat Mode"
+                >
+                  <Icon name="sparkle" size={14} />
+                </button>
+              )}
+              <button
+                className={
+                  iconBtn +
+                  (dictation?.recording ? " bg-red-50 text-red-600 hover:bg-red-100" : "") +
+                  (dictationBusy ? " opacity-60" : "") +
+                  (!voiceReady && !dictation?.recording ? " opacity-40" : "")
+                }
+                onClick={() => void toggleDictation()}
+                disabled={!!dictationBusy}
+                title={
+                  dictationBusy ||
+                  (dictation?.recording
+                    ? "Stop recording and transcribe"
+                    : voiceReady
+                      ? "Start local voice dictation"
+                      : "Configure Voice Input in Settings")
+                }
+                aria-label={dictation?.recording ? "Stop dictation" : voiceReady ? "Start dictation" : "Configure Voice Input in Settings"}
+                aria-disabled={!voiceReady && !dictation?.recording}
+              >
+                <Icon name={dictation?.recording ? "stop" : "mic"} size={16} />
+              </button>
+            </>
           )}
 
           {/* send / stop */}

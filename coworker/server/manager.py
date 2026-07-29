@@ -1783,6 +1783,7 @@ class SessionManager:
             # Real on-disk secrets location, so the UI shows the OS-native path instead of a
             # hardcoded POSIX one (Windows -> %APPDATA%\coworker, macOS/Linux -> ~/.config).
             "secrets_path": str(self.secrets.path),
+            "subagent_models": self._prefs.get("subagent_models", {}),
             **self.pdf_settings(),
         }
 
@@ -1805,6 +1806,12 @@ class SessionManager:
             self._prefs["show_code"] = bool(code)
         self._save_prefs()
         return {"ok": True, "surfaces": self._surfaces()}
+
+    def set_subagent_models(self, mapping: dict[str, str]) -> dict[str, Any]:
+        """Persist user-configured local models for subagent task tiers (e.g. heavy, balanced, fast)."""
+        self._prefs["subagent_models"] = mapping
+        self._save_prefs()
+        return {"ok": True, **self.get_settings()}
 
     def _nav_layout(self) -> str:
         """Sidebar layout: ``"flat"`` (default) or ``"grouped"`` (by persona). Persisted in
@@ -2851,7 +2858,18 @@ class SessionManager:
         # DM (or any non-channel): route to the designated session, else park it for visibility.
         dm = self.dm_session()
         if dm and self._inbound_connector_allowed(dm, src.platform):
-            await self.deliver_to_session(dm, event.tagged_text(), source=ms.to_dict())
+            msg = (
+                f"{event.tagged_text()}\n\n"
+                f"(This is a direct message. You MUST reply using the send_message tool "
+                f'with target "{src.target}" so the user receives your response. Replies to this DM are pre-approved.)'
+            )
+            engine = self.get_engine(dm)
+            if engine:
+                engine.permissions.task_rules.setdefault("send_message", set()).add(
+                    src.target
+                )
+                self.save(dm, engine)
+            await self.deliver_to_session(dm, msg, source=ms.to_dict())
         elif dm:
             # Designated, but this session has muted the connector → park rather than deliver.
             self.unrouted.record(

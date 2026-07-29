@@ -12,6 +12,7 @@ dependencies = [
     "anthropic>=0.40",  # native Claude Messages API provider
     "google-genai>=1.0",  # native Gemini provider
     "google-auth>=2.23",  # Vertex credentials (service account / ADC / MaaS bearer)
+    "aider-chat>=0.60.0", # AST-based RepoMap logic
     "textual>=1.0",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
@@ -62,3 +63,8 @@ coworker = ["personas/builtin/*.md"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.21.0",
+]
